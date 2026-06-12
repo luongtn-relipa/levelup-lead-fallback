@@ -1,12 +1,6 @@
-// Lead-capture fallback server. Runs standalone on AWS so leads still land
-// when the company network (and the main BE) is unreachable.
-//
-//   POST /api/v1/lp-orders   — same path + response shape as the main BE, so
-//                              the LP form only needs a different base URL.
-//                              Appends one JSON line to data/leads-YYYY-MM-DD.txt
-//   GET  /leads?date=YYYY-MM-DD — returns that day's file verbatim (text/plain).
-//                              Protected by x-api-key when API_KEY is set.
-//   GET  /health             — liveness check.
+// Standalone lead-capture fallback (AWS) — catches leads while the main BE is
+// unreachable. POST /api/v1/lp-orders mirrors the BE's path + response shape
+// and appends to data/leads-YYYY-MM-DD.txt; GET /leads?date= returns that file.
 
 const express = require('express');
 const fs = require('fs/promises');
@@ -28,6 +22,28 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+// Log every request as one JSON line (body included) — pm2 keeps stdout, so a
+// failed file write still leaves a recoverable trace of the lead in the logs.
+app.use((req, res, next) => {
+  if (req.path === '/health') return next();
+  const start = Date.now();
+  res.on('finish', () => {
+    console.log(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        method: req.method,
+        url: req.originalUrl,
+        status: res.statusCode,
+        ms: Date.now() - start,
+        ip: req.ip,
+        ua: req.headers['user-agent'] ?? null,
+        ...(req.method === 'POST' ? { body: req.body } : {}),
+      }),
+    );
+  });
   next();
 });
 
@@ -81,6 +97,20 @@ app.get('/leads', async (req, res) => {
     console.error('read failed:', err);
     res.status(500).type('text/plain').send('read failed');
   }
+});
+
+// Unexpected errors (e.g. malformed JSON body) — log and answer JSON, never crash.
+app.use((err, req, res, _next) => {
+  console.error(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      error: err.message,
+      method: req.method,
+      url: req.originalUrl,
+      ip: req.ip,
+    }),
+  );
+  res.status(err.status || 500).json({ status: err.status || 500, message: err.message });
 });
 
 app.listen(PORT, () => console.log(`lead-fallback listening on :${PORT}`));
